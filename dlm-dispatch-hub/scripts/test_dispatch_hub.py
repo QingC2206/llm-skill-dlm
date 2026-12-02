@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -3798,6 +3799,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
                 (("profile", "show", *common), 0),
                 (("profile", "clear", *common), 0),
                 (("session", "list", *common), 0),
+                (("session", "pace", *common), 0),
+                (("session", "pace", *common, "--dry-run"), 0),
                 (("session", "show", *common, "--task-id", "T001"), 1),
                 (("session", "unbind", *common, "--task-id", "T001"), 1),
                 (("session", "clear", *common), 0),
@@ -4499,6 +4502,271 @@ class WorkerProfileAndGuardTests(unittest.TestCase):
         )
         self.assertEqual(0, code_sc, err_sc)
         self.assertTrue(json.loads(out_sc)["cleared"])
+
+    def test_sequential_dispatch_pacing_plan_and_session_pace(self) -> None:
+        manifest = self.ws / "pacing_tasks.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "T1",
+                            "title": "Module A",
+                            "status": "ready",
+                            "write": ["src/a/**"],
+                        },
+                        {
+                            "id": "T2",
+                            "title": "Module B",
+                            "status": "ready",
+                            "write": ["src/b/**"],
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        _git(self.ws, "add", "pacing_tasks.json")
+        _git(self.ws, "commit", "-m", "add pacing manifest")
+
+        # 1. Plan JSON & Markdown surface sequential 1.0-2.0s randomized dispatch_pacing contract
+        code_p, out_p, err_p = _run_hub(
+            "plan", "--workspace", str(self.ws), "--manifest", str(manifest)
+        )
+        self.assertEqual(0, code_p, err_p)
+        plan_j = json.loads(out_p)
+        pacing = plan_j["dispatch_pacing"]
+        self.assertEqual("sequential_staggered", pacing["mode"])
+        self.assertEqual(1.0, pacing["min_interval_seconds"])
+        self.assertEqual(2.0, pacing["max_interval_seconds"])
+        self.assertTrue(pacing["randomized"])
+        self.assertEqual(["top_level_session"], pacing["applies_to_carriers"])
+        self.assertIn("session pace", pacing["pace_command"])
+        self.assertIn("session pace", plan_j["confirmation_note"])
+
+        code_md, out_md, err_md = _run_hub(
+            "plan",
+            "--workspace",
+            str(self.ws),
+            "--manifest",
+            str(manifest),
+            "--format",
+            "md",
+        )
+        self.assertEqual(0, code_md, err_md)
+        self.assertIn("Dispatch Pacing", out_md)
+        self.assertIn("1.0–2.0s", out_md)
+
+        # 2. First dispatch (no prior top-level session) does not sleep unnecessarily
+        code_p0, out_p0, err_p0 = _run_hub(
+            "session", "pace", "--workspace", str(self.ws)
+        )
+        self.assertEqual(0, code_p0, err_p0)
+        p0 = json.loads(out_p0)
+        self.assertEqual("first_dispatch_no_prior_session", p0["reason"])
+        self.assertEqual(0.0, p0["slept_seconds"])
+        self.assertEqual(0.0, p0["required_wait_seconds"])
+        self.assertIsNone(p0["last_dispatch_timestamp"])
+        self.assertGreaterEqual(p0["target_interval_seconds"], 1.0)
+        self.assertLessEqual(p0["target_interval_seconds"], 2.0)
+
+        # Confirm worker profile
+        code_prof, _, err_prof = _run_hub(
+            "profile",
+            "set",
+            "--workspace",
+            str(self.ws),
+            "--carrier",
+            "top_level_session",
+            "--model",
+            "harness-pro",
+            "--thinking-depth",
+            "high",
+            "--confirmation",
+            "确认独立主对话逐个派发",
+        )
+        self.assertEqual(0, code_prof, err_prof)
+
+        # 3. Binding a manual_window session does not trigger top-level programmatic dispatch pacing
+        code_mw, out_mw, err_mw = _run_hub(
+            "session",
+            "bind",
+            "--workspace",
+            str(self.ws),
+            "--task-id",
+            "T_MANUAL",
+            "--worker-session-id",
+            "manual-win-1",
+            "--carrier",
+            "manual_window",
+        )
+        self.assertEqual(0, code_mw, err_mw)
+        self.assertIsNotNone(json.loads(out_mw)["binding"]["bound_timestamp"])
+        code_pmw, out_pmw, err_pmw = _run_hub(
+            "session", "pace", "--workspace", str(self.ws), "--dry-run"
+        )
+        self.assertEqual(0, code_pmw, err_pmw)
+        self.assertEqual("first_dispatch_no_prior_session", json.loads(out_pmw)["reason"])
+
+        # 4. Binding a top_level_session records bound_timestamp & activates staggered pacing
+        code_b1, out_b1, err_b1 = _run_hub(
+            "session",
+            "bind",
+            "--workspace",
+            str(self.ws),
+            "--task-id",
+            "T1",
+            "--worker-session-id",
+            "conv-pace-1",
+            "--require-worker-profile",
+        )
+        self.assertEqual(0, code_b1, err_b1)
+        b1_ts = json.loads(out_b1)["binding"]["bound_timestamp"]
+        self.assertIsInstance(b1_ts, float)
+
+        # Dry-run immediately after binding reports required wait inside [1.0, 2.0] without sleeping
+        code_dry, out_dry, err_dry = _run_hub(
+            "session", "pace", "--workspace", str(self.ws), "--dry-run"
+        )
+        self.assertEqual(0, code_dry, err_dry)
+        dry_j = json.loads(out_dry)
+        self.assertEqual("dry_run", dry_j["action"])
+        self.assertEqual("staggered_from_last_dispatch", dry_j["reason"])
+        self.assertEqual(0.0, dry_j["slept_seconds"])
+        self.assertGreater(dry_j["required_wait_seconds"], 0.0)
+        self.assertAlmostEqual(b1_ts, dry_j["last_dispatch_timestamp"], places=3)
+
+        # Multiple dry-run samples across [1.0, 2.0] are randomized (not constant)
+        samples = set()
+        for _ in range(8):
+            c_s, o_s, e_s = _run_hub(
+                "session", "pace", "--workspace", str(self.ws), "--dry-run"
+            )
+            self.assertEqual(0, c_s, e_s)
+            val = json.loads(o_s)["target_interval_seconds"]
+            self.assertGreaterEqual(val, 1.0)
+            self.assertLessEqual(val, 2.0)
+            samples.add(val)
+        self.assertGreater(len(samples), 1, f"Expected randomized intervals, got {samples}")
+
+        # 5. Real short sleep with custom bounds waits at least the reported slept_seconds
+        #    and idempotent metadata re-bind does not overwrite bound_timestamp
+        time.sleep(0.05)
+        code_upd, out_upd, err_upd = _run_hub(
+            "session",
+            "bind",
+            "--workspace",
+            str(self.ws),
+            "--task-id",
+            "T1",
+            "--worker-session-id",
+            "conv-pace-1",
+            "--notes",
+            "metadata update only",
+        )
+        self.assertEqual(0, code_upd, err_upd)
+        upd_j = json.loads(out_upd)
+        self.assertEqual("updated", upd_j["action"])
+        self.assertEqual(b1_ts, upd_j["binding"]["bound_timestamp"])
+
+        # Re-bind with --replace advances last_dispatch_timestamp
+        code_rep, out_rep, err_rep = _run_hub(
+            "session",
+            "bind",
+            "--workspace",
+            str(self.ws),
+            "--task-id",
+            "T1",
+            "--worker-session-id",
+            "conv-pace-2",
+            "--replace",
+        )
+        self.assertEqual(0, code_rep, err_rep)
+        rep_ts = json.loads(out_rep)["binding"]["bound_timestamp"]
+        self.assertGreater(rep_ts, b1_ts)
+
+        # Retiring or purging the binding preserves last_dispatch_timestamp on the session doc
+        code_ret, _, err_ret = _run_hub(
+            "session",
+            "unbind",
+            "--workspace",
+            str(self.ws),
+            "--task-id",
+            "T1",
+            "--purge",
+        )
+        self.assertEqual(0, code_ret, err_ret)
+
+        t0 = time.monotonic()
+        code_wait, out_wait, err_wait = _run_hub(
+            "session",
+            "pace",
+            "--workspace",
+            str(self.ws),
+            "--min-seconds",
+            "0.25",
+            "--max-seconds",
+            "0.35",
+        )
+        wall_elapsed = time.monotonic() - t0
+        self.assertEqual(0, code_wait, err_wait)
+        wait_j = json.loads(out_wait)
+        self.assertEqual("paced", wait_j["action"])
+        self.assertAlmostEqual(rep_ts, wait_j["last_dispatch_timestamp"], places=3)
+        self.assertGreaterEqual(wait_j["target_interval_seconds"], 0.25)
+        self.assertLessEqual(wait_j["target_interval_seconds"], 0.35)
+        if wait_j["slept_seconds"] > 0:
+            self.assertEqual("staggered_from_last_dispatch", wait_j["reason"])
+            self.assertGreaterEqual(wall_elapsed + 0.02, wait_j["slept_seconds"])
+
+        # Once interval already elapsed, subsequent pace sleeps 0s unless --force
+        code_el, out_el, err_el = _run_hub(
+            "session",
+            "pace",
+            "--workspace",
+            str(self.ws),
+            "--min-seconds",
+            "0.01",
+            "--max-seconds",
+            "0.02",
+        )
+        self.assertEqual(0, code_el, err_el)
+        el_j = json.loads(out_el)
+        self.assertEqual("interval_already_elapsed", el_j["reason"])
+        self.assertEqual(0.0, el_j["slept_seconds"])
+
+        t1 = time.monotonic()
+        code_f, out_f, err_f = _run_hub(
+            "session",
+            "pace",
+            "--workspace",
+            str(self.ws),
+            "--min-seconds",
+            "0.06",
+            "--max-seconds",
+            "0.12",
+            "--force",
+        )
+        force_elapsed = time.monotonic() - t1
+        self.assertEqual(0, code_f, err_f)
+        f_j = json.loads(out_f)
+        self.assertEqual("forced_stagger_interval", f_j["reason"])
+        self.assertTrue(f_j["forced"])
+        self.assertGreaterEqual(f_j["slept_seconds"], 0.06)
+        self.assertLessEqual(f_j["slept_seconds"], 0.12)
+        self.assertGreaterEqual(force_elapsed + 0.02, f_j["slept_seconds"])
+
+        # 6. Invalid bounds fail closed with usage error (exit 2)
+        for bad_args in (
+            ("--min-seconds", "-0.5", "--max-seconds", "1.0"),
+            ("--min-seconds", "2.5", "--max-seconds", "1.0"),
+            ("--min-seconds", "nan", "--max-seconds", "2.0"),
+            ("--min-seconds", "1.0", "--max-seconds", "inf"),
+        ):
+            code_bad, _, err_bad = _run_hub(
+                "session", "pace", "--workspace", str(self.ws), *bad_args
+            )
+            self.assertEqual(2, code_bad, f"{bad_args}: {err_bad}")
 
 
 class LiveAppendAndMidFlightSyncTests(unittest.TestCase):

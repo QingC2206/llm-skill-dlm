@@ -44,6 +44,11 @@ python -m unittest discover -p "test_*.py"
 
 ## Changelog
 
+### 2026-12-02 — Sequential Staggered Top-Level Dispatch Pacing (`dlm-dispatch-hub`)
+
+- Enforced **one-by-one staggered launching** for programmatic top-level worker conversations across `dlm-dispatch-hub/SKILL.md`, `references/worker-brief-and-merge.md`, `agents/openai.yaml`, and `scripts/dispatch_hub.py`: parallel wave slots and live-append hot-dispatches must never be burst-launched simultaneously; consecutive top-level conversation launches must be spaced by a randomized **1.0–2.0s** interval to avoid triggering anomaly/rate-limit protections.
+- Added strictly read-only `dispatch_hub.py session pace [--min-seconds 1.0 --max-seconds 2.0] [--force] [--dry-run]` backed by high-precision `bound_timestamp` / `last_dispatch_timestamp` tracking in `session bind` (preserving timestamps across `session update` / `session unbind` and ignoring idempotent metadata-only updates and `manual_window` bindings), and surfaced machine-readable `dispatch_pacing` metadata in `plan` JSON and Markdown outputs.
+
 ### 2026-12-02 — Mechanical Cold-Start Completeness Gate (`cold_start.required` / `I16`)
 
 - Added host policy `cold_start.required` (default `false`; configurable thresholds `min_epic_field_chars`, `min_epic_scope_chars`, `min_task_design_chars`) and deterministic invariant `I16` across `dlm_config.py`, `dlm_invariants.py`, `dlm.py`, `dlm_signals.py`, `dlm_handoff.py`, and `dispatch_hub.py`.

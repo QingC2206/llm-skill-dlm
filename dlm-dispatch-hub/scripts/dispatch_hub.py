@@ -16,7 +16,9 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -56,6 +58,8 @@ PROFILE_SCHEMA = "dlm.dispatch_profile/1"
 SESSION_SCHEMA = "dlm.dispatch_sessions/1"
 DEFAULT_SESSION_ID = "default"
 DEFAULT_CARRIER = "top_level_session"
+DEFAULT_DISPATCH_PACING_MIN_SECONDS = 1.0
+DEFAULT_DISPATCH_PACING_MAX_SECONDS = 2.0
 ALLOWED_CARRIERS = frozenset({"top_level_session", "manual_window", "subagent"})
 ACTIVE_WORKER_SESSION_STATES = frozenset(
     {"running", "idle", "awaiting_review", "paused"}
@@ -786,7 +790,39 @@ def _empty_sessions_doc(session_id: str) -> dict[str, Any]:
         "session": session_id,
         "active_bindings": {},
         "history": [],
+        "last_dispatch_timestamp": None,
     }
+
+
+def _coerce_finite_timestamp(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _latest_top_level_dispatch_timestamp(doc: dict[str, Any]) -> float | None:
+    candidates: list[float] = []
+    top_ts = _coerce_finite_timestamp(doc.get("last_dispatch_timestamp"))
+    if top_ts is not None:
+        candidates.append(top_ts)
+    for rec in (
+        *(doc.get("active_bindings") or {}).values(),
+        *(doc.get("history") or []),
+    ):
+        if not isinstance(rec, dict):
+            continue
+        rec_carrier = str(rec.get("carrier") or "").strip().lower() or DEFAULT_CARRIER
+        if rec_carrier != DEFAULT_CARRIER:
+            continue
+        ts = _coerce_finite_timestamp(rec.get("bound_timestamp"))
+        if ts is None:
+            ts = _coerce_finite_timestamp(rec.get("bound_epoch"))
+        if ts is not None:
+            candidates.append(ts)
+    return max(candidates) if candidates else None
 
 
 def _read_sessions_readonly(
@@ -822,6 +858,9 @@ def _read_sessions_readonly(
         "session": sid,
         "active_bindings": norm_active,
         "history": norm_history,
+        "last_dispatch_timestamp": _coerce_finite_timestamp(
+            data.get("last_dispatch_timestamp")
+        ),
     }
 
 
@@ -968,7 +1007,8 @@ def session_bind(
     notes_val = _require_clean_nonempty(notes, "--notes") if notes is not None else None
 
     sfile = _sessions_path(ctx.host, sid)
-    now = int(time.time())
+    now_ts = round(time.time(), 3)
+    now = int(now_ts)
     ensure_hub_state_root(ctx.host)
     with sessions_lock(ctx.host, sid):
         doc = _read_sessions_readonly(ctx.host, sid)
@@ -1045,9 +1085,12 @@ def session_bind(
                 "result_summary": None,
                 "commit_sha": None,
                 "bound_epoch": now,
+                "bound_timestamp": now_ts,
                 "updated_epoch": now,
             }
             active[tid] = record
+            if eff_carrier == DEFAULT_CARRIER:
+                doc["last_dispatch_timestamp"] = now_ts
 
         sfile.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(sfile, doc)
@@ -1331,6 +1374,81 @@ def session_clear(
         "action": "cleared",
         "cleared": existed,
         "session": sid,
+    }
+
+
+def session_pace(
+    ctx: HubContext,
+    *,
+    session_id: str = DEFAULT_SESSION_ID,
+    min_seconds: float = DEFAULT_DISPATCH_PACING_MIN_SECONDS,
+    max_seconds: float = DEFAULT_DISPATCH_PACING_MAX_SECONDS,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Enforce randomized sequential stagger pacing between top-level worker dispatches (strictly read-only)."""
+    sid = validate_safe_id(session_id, "session")
+    if (
+        isinstance(min_seconds, bool)
+        or not isinstance(min_seconds, (int, float))
+        or not math.isfinite(float(min_seconds))
+        or float(min_seconds) < 0.0
+    ):
+        raise HubUsageError(
+            f"Invalid --min-seconds {min_seconds!r}: must be a finite number >= 0"
+        )
+    if (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not math.isfinite(float(max_seconds))
+        or float(max_seconds) < float(min_seconds)
+    ):
+        raise HubUsageError(
+            f"Invalid --max-seconds {max_seconds!r}: must be a finite number >= --min-seconds ({min_seconds})"
+        )
+    min_val = float(min_seconds)
+    max_val = float(max_seconds)
+    target_interval = round(random.SystemRandom().uniform(min_val, max_val), 3)
+
+    doc = _read_sessions_readonly(ctx.host, sid)
+    last_ts = _latest_top_level_dispatch_timestamp(doc)
+    now_ts = time.time()
+    elapsed: float | None = (
+        round(max(0.0, now_ts - last_ts), 3) if last_ts is not None else None
+    )
+
+    if force:
+        wait_seconds = target_interval
+        reason = "forced_stagger_interval"
+    elif last_ts is None:
+        wait_seconds = 0.0
+        reason = "first_dispatch_no_prior_session"
+    elif elapsed is not None and elapsed >= target_interval:
+        wait_seconds = 0.0
+        reason = "interval_already_elapsed"
+    else:
+        wait_seconds = round(max(0.0, target_interval - (elapsed or 0.0)), 3)
+        reason = "staggered_from_last_dispatch"
+
+    slept_seconds = 0.0
+    if not dry_run and wait_seconds > 0.0:
+        time.sleep(wait_seconds)
+        slept_seconds = wait_seconds
+
+    return {
+        "ok": True,
+        "action": "dry_run" if dry_run else "paced",
+        "session": sid,
+        "min_interval_seconds": min_val,
+        "max_interval_seconds": max_val,
+        "target_interval_seconds": target_interval,
+        "last_dispatch_timestamp": last_ts,
+        "elapsed_since_last_dispatch_seconds": elapsed,
+        "required_wait_seconds": wait_seconds,
+        "slept_seconds": slept_seconds,
+        "forced": force,
+        "dry_run": dry_run,
+        "reason": reason,
     }
 
 
@@ -3600,7 +3718,10 @@ def build_dispatch_plan(
     )
     base_confirmation_note += (
         f" Worker carrier defaults to '{DEFAULT_CARRIER}' (independent top-level conversations); "
-        "silent downgrade to subagents is prohibited without explicit user downgrade authorization."
+        "silent downgrade to subagents is prohibited without explicit user downgrade authorization. "
+        f"Dispatch top-level worker conversations strictly one by one with a randomized "
+        f"{DEFAULT_DISPATCH_PACING_MIN_SECONDS:.1f}-{DEFAULT_DISPATCH_PACING_MAX_SECONDS:.1f}s "
+        "interval between consecutive launches ('dispatch_hub.py session pace') to avoid burst/anomaly detection."
     )
     if requires_profile_confirmation:
         base_confirmation_note += (
@@ -3615,6 +3736,20 @@ def build_dispatch_plan(
         c.id for c in all_in_flight if c.id not in active_bindings
     ]
 
+    dispatch_pacing = {
+        "mode": "sequential_staggered",
+        "min_interval_seconds": DEFAULT_DISPATCH_PACING_MIN_SECONDS,
+        "max_interval_seconds": DEFAULT_DISPATCH_PACING_MAX_SECONDS,
+        "randomized": True,
+        "applies_to_carriers": [DEFAULT_CARRIER],
+        "pace_command": f"dispatch_hub.py session pace --session {worker_profile['session']}",
+        "rule": (
+            "Dispatch top-level worker conversations strictly one by one (never in a parallel burst); "
+            f"wait a randomized {DEFAULT_DISPATCH_PACING_MIN_SECONDS:.1f}-{DEFAULT_DISPATCH_PACING_MAX_SECONDS:.1f}s "
+            "interval between consecutive top-level conversation dispatches to avoid anomaly/rate-limit triggers."
+        ),
+    }
+
     return {
         "ok": True,
         "mode": mode,
@@ -3623,6 +3758,7 @@ def build_dispatch_plan(
         "default_worker_carrier": DEFAULT_CARRIER,
         "worker_carrier": effective_carrier,
         "subagent_downgrade_allowed": subagent_downgrade_allowed,
+        "dispatch_pacing": dispatch_pacing,
         "requires_user_confirmation": requires_confirmation,
         "requires_worker_profile_confirmation": requires_profile_confirmation,
         "worker_profile": worker_profile,
@@ -3705,6 +3841,9 @@ def render_plan_markdown(plan: dict[str, Any]) -> str:
     carrier_display = (
         f"`{carrier}` via `{carrier_backend}`" if carrier_backend else f"`{carrier}`"
     )
+    pacing = plan.get("dispatch_pacing") or {}
+    p_min = pacing.get("min_interval_seconds", DEFAULT_DISPATCH_PACING_MIN_SECONDS)
+    p_max = pacing.get("max_interval_seconds", DEFAULT_DISPATCH_PACING_MAX_SECONDS)
     lines: list[str] = [
         f"# Dispatch Hub Plan (`{plan['strategy']}`)",
         "",
@@ -3712,6 +3851,7 @@ def render_plan_markdown(plan: dict[str, Any]) -> str:
         f"- **Source Mode**: `{plan['mode']}`",
         f"- **Hub Role Guard**: `{plan.get('hub_role_guard', 'orchestrate_only')}`",
         f"- **Worker Carrier**: {carrier_display} (default: `{DEFAULT_CARRIER}`; silent subagent downgrade prohibited)",
+        f"- **Dispatch Pacing**: `sequential_staggered` (one by one, randomized `{p_min:.1f}–{p_max:.1f}s` interval between consecutive top-level conversation launches; never burst-dispatch)",
         f"- **Requires User Confirmation**: `{plan['requires_user_confirmation']}`",
         f"- **Requires Worker Profile Confirmation**: `{plan.get('requires_worker_profile_confirmation', True)}` ({wp_summary})",
         f"- **Pre-existing Dirty Files**: `{len(plan['workspace_dirty_files'])}`",
@@ -4727,6 +4867,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hub session identifier (default: 'default')",
     )
 
+    p_space = sess_sub.add_parser(
+        "pace",
+        help="Wait a randomized 1.0-2.0s stagger interval since the last top-level conversation dispatch (strictly read-only)",
+    )
+    p_space.add_argument("--workspace", type=Path, help="Workspace root directory")
+    p_space.add_argument("--cache-dir", type=Path, help="Override cache directory")
+    p_space.add_argument(
+        "--session",
+        default=DEFAULT_SESSION_ID,
+        help="Hub session identifier (default: 'default')",
+    )
+    p_space.add_argument(
+        "--min-seconds",
+        type=float,
+        default=DEFAULT_DISPATCH_PACING_MIN_SECONDS,
+        help=f"Minimum randomized stagger interval in seconds (default: {DEFAULT_DISPATCH_PACING_MIN_SECONDS})",
+    )
+    p_space.add_argument(
+        "--max-seconds",
+        type=float,
+        default=DEFAULT_DISPATCH_PACING_MAX_SECONDS,
+        help=f"Maximum randomized stagger interval in seconds (default: {DEFAULT_DISPATCH_PACING_MAX_SECONDS})",
+    )
+    p_space.add_argument(
+        "--force",
+        action="store_true",
+        help="Always wait a full freshly sampled random interval even if no prior dispatch is bound or enough time has elapsed",
+    )
+    p_space.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute the randomized stagger interval and required wait without sleeping",
+    )
+
     p_man = sub.add_parser(
         "manifest",
         help="Atomically append or update generic harness tasks during live mid-flight dispatch",
@@ -5273,6 +5447,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.sess_cmd == "clear":
                 res = session_clear(ctx, session_id=args.session)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if args.sess_cmd == "pace":
+                res = session_pace(
+                    ctx,
+                    session_id=args.session,
+                    min_seconds=args.min_seconds,
+                    max_seconds=args.max_seconds,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
 
